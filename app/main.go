@@ -11,6 +11,7 @@ import (
 
 	"github.com/mqtt-home/mqtt-washdata/config"
 	"github.com/mqtt-home/mqtt-washdata/dryer"
+	"github.com/mqtt-home/mqtt-washdata/health"
 	"github.com/mqtt-home/mqtt-washdata/version"
 	"github.com/mqtt-home/mqtt-washdata/web"
 	"github.com/philipparndt/go-logger"
@@ -63,6 +64,9 @@ func main() {
 		logger.Info("Web interface is disabled in the configuration")
 	} else {
 		webServer := web.NewWebServer(manager)
+		heartbeat := health.NewHeartbeat(cfg.MQTT.Topic+"/bridge/heartbeat", health.DefaultInterval, health.DefaultMaxAge)
+		heartbeat.Start()
+		webServer.SetMQTTCheck(heartbeat.Age, health.DefaultMaxAge)
 		manager.SetStatusCallback(webServer.BroadcastStatus)
 		go func() {
 			if err := webServer.Start(cfg.Web.Port); err != nil {

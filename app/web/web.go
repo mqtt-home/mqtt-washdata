@@ -25,6 +25,9 @@ const webRoot = "./web/dist"
 type WebServer struct {
 	manager *dryer.Manager
 	router  *chi.Mux
+	// mqttAge reports how long ago MQTT last proved to work; nil skips the check.
+	mqttAge    func() time.Duration
+	mqttMaxAge time.Duration
 
 	mu         sync.RWMutex
 	sseClients map[string]chan string
@@ -100,7 +103,20 @@ func (ws *WebServer) healthCheck(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// SetMQTTCheck makes the liveness probe fail once MQTT has not proven to work
+// for longer than maxAge, so the orchestrator restarts a stalled service.
+func (ws *WebServer) SetMQTTCheck(age func() time.Duration, maxAge time.Duration) {
+	ws.mqttAge = age
+	ws.mqttMaxAge = maxAge
+}
+
 func (ws *WebServer) liveness(w http.ResponseWriter, _ *http.Request) {
+	if ws.mqttAge != nil {
+		if age := ws.mqttAge(); age > ws.mqttMaxAge {
+			http.Error(w, fmt.Sprintf("mqtt: no heartbeat for %s", age.Round(time.Second)), http.StatusServiceUnavailable)
+			return
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
 }

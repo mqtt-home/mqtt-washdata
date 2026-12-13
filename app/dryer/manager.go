@@ -27,10 +27,24 @@ type Manager struct {
 
 	procMu sync.Mutex // serializes readings (MQTT callbacks may be concurrent)
 
+	// readings decouples the paho callback from processing, see onShellyMessage.
+	readings chan reading
+
 	mu       sync.RWMutex
 	live     LiveStatus
 	onStatus func(LiveStatus)
 }
+
+// reading is one parsed Shelly sample waiting to be processed.
+type reading struct {
+	ts          time.Time
+	power       float64
+	energyTotal float64
+	hasEnergy   bool
+}
+
+// readingsBuffer absorbs the burst a Shelly sends when it reconnects.
+const readingsBuffer = 256
 
 func NewManager(cfg config.DryerConfig, pubTopic string, retain bool, store *Store) *Manager {
 	return &Manager{
@@ -40,6 +54,7 @@ func NewManager(cfg config.DryerConfig, pubTopic string, retain bool, store *Sto
 		detector:   NewDetector(cfg.Detection),
 		store:      store,
 		classifier: NewClassifier(),
+		readings:   make(chan reading, readingsBuffer),
 		live:       LiveStatus{State: StateIdle, DryerName: cfg.Name, RemainingSec: -1, Progress: -1},
 	}
 }
@@ -55,6 +70,8 @@ func (m *Manager) SetStatusCallback(fn func(LiveStatus)) {
 // Start learns from history and subscribes to the Shelly status topic.
 func (m *Manager) Start() {
 	m.classifier.Build(m.store.All())
+
+	go m.processReadings()
 
 	// Subscribe to both message styles: plain component status and Gen2+/Gen3
 	// RPC notifications — which one a device uses depends on its MQTT settings.
@@ -82,7 +99,24 @@ func (m *Manager) onShellyMessage(topic string, payload []byte) {
 		// RPC notification without power data (e.g. a sys-only update).
 		return
 	}
-	m.process(time.Now(), st.Apower, st.Aenergy.Total, st.Aenergy.Total > 0)
+	// Never process on the paho callback goroutine: processing publishes the
+	// live status and waits for the broker's ack. While the callback blocks,
+	// paho cannot dispatch the next incoming message, so a second Shelly
+	// message arriving before that ack stalls the reader, the ack is never
+	// read and the client deadlocks for good (no reconnect, no crash).
+	r := reading{ts: time.Now(), power: st.Apower, energyTotal: st.Aenergy.Total, hasEnergy: st.Aenergy.Total > 0}
+	select {
+	case m.readings <- r:
+	default:
+		logger.Warn("Dropping Shelly reading, processing is backed up", "topic", topic)
+	}
+}
+
+// processReadings feeds queued readings through detection, in arrival order.
+func (m *Manager) processReadings() {
+	for r := range m.readings {
+		m.process(r.ts, r.power, r.energyTotal, r.hasEnergy)
+	}
 }
 
 // process handles a single reading (serialized).
